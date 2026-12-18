@@ -239,6 +239,109 @@ const result = await session.run("Find and fix the flaky test", { onText: (t) =>
 
 More examples, the error types and the current limitations are in [examples/harness-runtime](examples/harness-runtime/README.md).
 
+## **MicroVMs**
+`@digitalocean/dots/microvm` creates and manages DigitalOcean MicroVMs (`/v2/microvms`) and reads the public Insights API. It follows the same hand-written layout as `@digitalocean/dots/sandbox`: every JSON call goes through the generated DoTS client, and records are mapped to the hand-written `*Info` types.
+
+```typescript
+import { MicroVM } from "@digitalocean/dots/microvm";
+
+const vm = await MicroVM.create({
+    name: "agent-1",
+    source: { image: "ubuntu-26.04" },
+    idleTimeout: "10m",
+    autoResume: true,
+    ingress: false,
+});
+console.log(vm.id, vm.state, vm.region);
+
+await vm.exec(["echo", "hello"]);       // argv, no shell; 60-second cap
+await vm.shell("uname -a");             // /bin/sh -lc
+await vm.pause();
+await vm.resume();
+await vm.kill();
+```
+
+`source` is one of `{ image }` for a managed image slug from the image catalog, `{ ociImage, region, size }` for a public OCI image, or `{ checkpointId }` for a checkpoint. With a managed image, `region` and `size` are optional; the image's catalog defaults and requirements apply. `privileged: true`, `egress`, and `command`/`entrypoint` require an `ociImage` source; the API rejects them with a managed image or checkpoint.
+
+`vm.info` is the last record from the API. `vm.getInfo()` re-reads it, `vm.isRunning()` checks the state, and `vm.waitUntilRunning()`, `vm.waitUntilPaused()`, `vm.waitUntilTerminated()` and `vm.waitUntilEndpoint()` poll with a deadline. `MicroVM.connect(id)` fetches a MicroVM and resumes it if it is paused.
+
+`MicroVM.list()` returns a paginator, so a `for await` loop walks every page:
+
+```typescript
+for await (const item of MicroVM.list({ tag: "agent" })) {
+    console.log(item.id, item.state);
+}
+const firstPage = await MicroVM.list({ perPage: 25 }).nextItems();
+```
+
+#### Files and checkpoints
+```typescript
+await vm.files.write("/workspace/config.json", '{"ok":true}\n', { mode: "0600" });
+const bytes = await vm.files.read("/workspace/config.json");  // Uint8Array, 64 MiB cap
+
+const checkpoint = await vm.checkpoint({ name: "before-upgrade" });
+const restored = await MicroVM.create({
+    name: "agent-1-restored",
+    source: { checkpointId: checkpoint.id },
+});
+
+// Checkpoint is also a resource class: import { Checkpoint } from "@digitalocean/dots/microvm".
+const again = await Checkpoint.get(checkpoint.id);
+for await (const item of Checkpoint.list({ microvmId: vm.id })) {
+    console.log(item.id, item.status);
+}
+```
+
+#### URLs and access tokens
+```typescript
+const url = await vm.addUrl({ port: 8080 });
+await vm.refresh();                      // poll vm.info.urls until the entry is ACTIVE
+console.log(vm.info.urls?.find((u) => u.port === 8080)?.hostname);
+await vm.removeUrl(url.id!);
+```
+
+Preview URLs require a DigitalOcean API token in the `Authorization` header. `vm.createAccessToken(name, expiresInSeconds)` creates a token scoped to one MicroVM's URLs; the secret is returned once.
+
+#### Observability
+```typescript
+const metrics = await vm.metrics({ start: Date.now() - 3_600_000, end: Date.now() });
+console.log(metrics.summary.cpuPct, metrics.summary.memoryBytes);
+
+await vm.setTelemetry({ logs: true });
+const logs = await vm.logs({ start: Date.now() - 3_600_000, end: Date.now() });
+```
+
+#### Image catalog
+```typescript
+const categories = await MicroVM.listImageCategories();
+const { microvmImages } = await MicroVM.listImages({ category: "databases" });
+const image = await MicroVM.getImage(microvmImages[0].slug, { arch: "x86_64" });
+console.log(image.details.name, image.create.defaults.size, image.create.requirements);
+```
+
+`listImages` returns the newest published version of each image DigitalOcean builds; `getImage` adds the `versions` you can pin. `create.defaults` can be merged into a create request, and `create.requirements` lists the minimum size, regions, required environment variables, and whether the image needs `privileged: true`. The catalog is read-only and the same for every team.
+
+Create from a managed image with its slug; `region` and `size` are optional:
+
+```typescript
+const vm = await MicroVM.create({
+    name: "postgres-17",
+    source: { image: "postgres-17" },
+});
+```
+
+#### Binding a token once
+```typescript
+import { MicroVMClient } from "@digitalocean/dots/microvm";
+
+const client = new MicroVMClient({ token: process.env.DIGITALOCEAN_ACCESS_TOKEN });
+const vm = await client.MicroVM.create({ name: "agent-1", source: { image: "ubuntu-26.04" } });
+```
+
+Errors are subclasses of `MicroVMError`, including `MicroVMAuthenticationError`, `MicroVMNotFoundError`, `MicroVMConflictError`, `MicroVMRateLimitError`, `MicroVMTimeoutError`, `MicroVMServiceError`, and `MicroVMFeatureDisabledError`. The module also supports `await using vm = await MicroVM.create(...)` to delete at scope exit.
+
+See [examples/microvm](examples/microvm) for runnable scripts.
+
 ## **Known Issues**
 
 >This section lists the known issues of the client generator.
